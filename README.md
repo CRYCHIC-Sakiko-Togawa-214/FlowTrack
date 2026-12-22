@@ -54,9 +54,10 @@ python edit.py \
   --flowtrack_lambda 0.20
 ```
 
-Supported sizes are `832*480` and `480*832`; set `--size` explicitly. The single-video
-loader samples up to 41 frames and resizes to `832×480`. It is intended as an editing
-entry point; use dataset mode below for source-resolution evaluation.
+Single-video mode reads up to 41 frames and resizes to `832*480` (default) or
+`480*832`. It repeats the last frame when needed to reach a length of `4n+1`
+and removes the padding after decoding. Use dataset mode for source-resolution
+evaluation.
 
 ### Dataset mode
 
@@ -93,17 +94,50 @@ files are skipped. Filters include `--video_names`, `--indices`, `--start_index`
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--flowtrack_lambda` | `0.20` | Strength of causal edit-signal memory |
+| `--flowtrack_kappa` | `30` | Sharpness of the sigmoid around the Otsu threshold |
 | `--flowtrack_state_mode` | `otsu` | State cost: `otsu`, `none`, or `uniform` |
 | `--flowtrack_memory_mode` | `pre` | Pre-execution memory; `none` for the ablation |
 | `--flowtrack_log_stats` | `false` | Record controller diagnostics |
+| `--skip_timesteps` | `16` | Initial steps skipped by the CLI, must be less than `--sample_steps` |
 | `--sample_steps` | `50` | Denoising steps |
 | `--sample_shift` | `5.0` | Flow sampling shift |
 
-Use `python edit.py --help` for the complete CLI. The configuration above follows
-code defaults; retain the paper's exact prompts, seeds, data, and environment when
-reproducing experiments. Benchmark data, metric implementations, and model weights
-must be obtained separately. The code check in CI verifies Python syntax, not GPU
-inference or benchmark results.
+### Reproducing the controller ablations
+
+Keep `--use_flowtrack true --flowtrack_memory_mode pre` and use the same input,
+prompt pair, seed, guidance and schedule across runs. Give each run a distinct
+output directory because dataset mode skips existing videos.
+
+| Execution rule | `--flowtrack_lambda` | `--flowtrack_state_mode` | Solver input |
+| --- | --- | --- | --- |
+| Direct execution | `0` | `none` | Raw guided velocity difference |
+| Causal direction only | `0.20` | `none` | Carried direction |
+| Support only | `0` | `otsu` | Soft support times the raw difference |
+| FlowTrack | `0.20` | `otsu` | Soft support times the carried direction |
+
+Each step uses the current scheduler sigma and the same noise for both branches.
+The initial direction is zero. Later steps retain the direction before attenuation.
+The controller spatially averages the channel mean of the absolute raw difference
+with a zero-padded 3×3 kernel, then computes one 256-bin Otsu threshold over the
+whole video. A pooled range of at most `1e-12` gives unit support. For the
+sharpness study, set `--flowtrack_kappa` to `10`, `20`, `30`, `40` or `60`.
+
+`--flowtrack_memory_mode none` sets the effective memory strength to zero.
+`--use_flowtrack false` alone selects direct execution. To use the legacy
+proximal controller, also set `--use_traj_prox true`. The `uniform` cost option
+is an additional experiment outside the four rows above.
+
+With `--flowtrack_log_stats true`, the log includes the L2 norm of the change
+in implied displacement, direction variation and response leakage per step.
+Direction variation is undefined on the first step and for zero-energy pairs.
+These are absolute diagnostics. The paper reports aggregates relative to Direct
+execution. The benchmark data, evaluation tools and model weights are separate.
+
+### CPU tests
+
+Run `python -m unittest discover -s tests -v` with PyTorch, NumPy, diffusers and
+tqdm installed. The tests use synthetic velocities with the repository's UniPC
+and DPM++ schedulers. No model checkpoint or GPU is needed.
 
 ## Code structure
 

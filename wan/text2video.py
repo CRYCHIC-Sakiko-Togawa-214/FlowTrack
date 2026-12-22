@@ -14,10 +14,6 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from .distributed.fsdp import shard_model
-from .modules.model import WanModel
-from .modules.t5 import T5EncoderModel
-from .modules.vae import WanVAE
 from .utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                get_sampling_sigmas, retrieve_timesteps)
 from .utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
@@ -57,6 +53,11 @@ class WanT2V:
             t5_cpu (`bool`, *optional*, defaults to False):
                 Whether to place T5 model on CPU. Only works without t5_fsdp.
         """
+        from .distributed.fsdp import shard_model
+        from .modules.model import WanModel
+        from .modules.t5 import T5EncoderModel
+        from .modules.vae import WanVAE
+
         self.device = torch.device(f"cuda:{device_id}")
         self.config = config
         self.rank = rank
@@ -304,58 +305,50 @@ class WanT2V:
         )
 
     @staticmethod
-    def _compute_flowtrack_state_cost(
+    def _flowtrack_support(
         reference_velocity: torch.Tensor,
         *,
-        flowtrack_lambda: float = 0.0,
+        flowtrack_state_mode: str = "otsu",
         flowtrack_s_min: float = 0.0,
         assignment_sharpness: float = 30.0,
         response_eps: float = 1e-12,
-    ) -> torch.Tensor:
-        """Construct a_k from two-class response-calibrated execution assignment.
+        diagnostics: bool = False,
+    ):
+        """Return soft support and, for leakage diagnostics, the high-response mask.
 
-        Theory mapping:
-            m_k(i) = mean_c |d_k(i, c)|
-            tau_k = Otsu threshold that minimizes two-class within variance
-            z_k(i) = sigmoid(kappa * (m_k(i) - tau_k) / (tau_k + eps))
-            tilde_s_k(i) = z_k(i)
-            alpha_k(i) = (1 + lambda_tau) * (1 / tilde_s_k(i) - 1)
-            a_k(i, c) = alpha_k(i)
-
-        The returned tensor has shape [1, T, H, W] and is broadcast over the
-        channel dimension when used in the control update.
+        The signal has shape [C, T, H, W]. Both fields have shape [1, T, H, W].
+        Support depends only on the current raw signal, independently of lambda.
         """
-        lam = float(max(0.0, flowtrack_lambda))
-        s_min = float(max(0.0, min(1.0, flowtrack_s_min)))
-        drift = reference_velocity.to(dtype=torch.float32)
-        response = drift.abs().mean(dim=0, keepdim=True)
-        if lam == 0.0:
-            return torch.zeros_like(response).to(
-                device=reference_velocity.device,
-                dtype=reference_velocity.dtype,
-            )
-        response = F.avg_pool3d(
-            response.unsqueeze(0),
-            kernel_size=(1, 3, 3),
-            stride=1,
-            padding=(0, 1, 1),
-        ).squeeze(0)
-        if float((response.max() - response.min()).abs().item()) <= float(response_eps):
-            return torch.zeros_like(response).to(
-                device=reference_velocity.device,
-                dtype=reference_velocity.dtype,
-            )
+        mode = flowtrack_state_mode.lower()
+        if mode not in {"otsu", "none", "uniform"}:
+            raise ValueError(f"Unsupported flowtrack_state_mode: {mode}")
+        if not math.isfinite(assignment_sharpness) or assignment_sharpness <= 0:
+            raise ValueError("FlowTrack kappa must be finite and positive")
+        if mode == "none" and not diagnostics:
+            return torch.ones_like(reference_velocity[:1], dtype=torch.float32), None
+
+        response = reference_velocity.float().abs().mean(dim=0, keepdim=True)
+        # Pool each frame independently, then estimate one threshold per video.
+        response = F.avg_pool2d(response, kernel_size=3, stride=1, padding=1)
+        low, high = torch.aminmax(response)
+        if (high - low).item() <= response_eps:
+            ones = torch.ones_like(response)
+            return ones, ones.bool() if diagnostics else None
+
         threshold = WanT2V._otsu_response_threshold(response)
-        sharpness = float(max(1e-3, assignment_sharpness))
-        support = torch.sigmoid(sharpness * (response - threshold) / (threshold + float(response_eps)))
-        support = support.clamp(0.0, 1.0)
-        execution_coeff = s_min + (1.0 - s_min) * support
-        execution_coeff = execution_coeff.clamp(min=s_min, max=1.0)
-        state_cost = (1.0 + lam) * (1.0 / execution_coeff.clamp_min(1e-6) - 1.0)
-        return state_cost.clamp_min(0.0).to(
-            device=reference_velocity.device,
-            dtype=reference_velocity.dtype,
+        high_response = response > threshold if diagnostics else None
+        if mode == "none":
+            return torch.ones_like(response), high_response
+        support = torch.sigmoid(
+            assignment_sharpness * (response - threshold) / (threshold + response_eps)
         )
+        if flowtrack_s_min:
+            floor = min(1.0, max(0.0, float(flowtrack_s_min)))
+            support = floor + (1.0 - floor) * support
+        if mode == "uniform":
+            # A spatially averaged cost gives the harmonic mean of support.
+            support = support.reciprocal().mean().reciprocal().expand_as(support)
+        return support, high_response
 
     @staticmethod
     def _resolve_flowtrack_state_cost(
@@ -365,37 +358,19 @@ class WanT2V:
         flowtrack_s_min: float = 0.0,
         flowtrack_state_mode: str = "otsu",
         assignment_sharpness: float = 30.0,
+        response_eps: float = 1e-12,
     ) -> torch.Tensor:
-        """Resolve a_k for FlowTrack and its structural ablations.
-
-        Modes:
-            otsu: default pointwise state-dependent execution cost.
-            none: no state-dependent execution cost, i.e. a_k = 0.
-            uniform: replace pointwise a_k with its global mean.
-        """
-        mode = str(flowtrack_state_mode).lower()
-        drift = reference_velocity.to(dtype=torch.float32)
-        zero_cost = torch.zeros_like(drift[:1]).to(
-            device=reference_velocity.device,
-            dtype=reference_velocity.dtype,
-        )
-        if mode == "none":
-            return zero_cost
-        if mode not in {"otsu", "uniform"}:
-            raise ValueError(f"Unsupported flowtrack_state_mode: {flowtrack_state_mode}")
-
-        state_cost = WanT2V._compute_flowtrack_state_cost(
+        """Equivalent cost for callers using the objective form of the controller."""
+        support, _ = WanT2V._flowtrack_support(
             reference_velocity,
-            flowtrack_lambda=flowtrack_lambda,
+            flowtrack_state_mode=flowtrack_state_mode,
             flowtrack_s_min=flowtrack_s_min,
             assignment_sharpness=assignment_sharpness,
+            response_eps=response_eps,
         )
-        if mode == "uniform":
-            return state_cost.to(dtype=torch.float32).mean().expand_as(state_cost).clone().to(
-                device=reference_velocity.device,
-                dtype=reference_velocity.dtype,
-            )
-        return state_cost
+        return (1.0 + max(0.0, flowtrack_lambda)) * (support.reciprocal() - 1.0)
+
+    _compute_flowtrack_state_cost = _resolve_flowtrack_state_cost
 
     @staticmethod
     def _otsu_response_threshold(response: torch.Tensor, bins: int = 256) -> torch.Tensor:
@@ -413,13 +388,9 @@ class WanT2V:
 
         bins = int(max(8, bins))
         hist = torch.histc(values, bins=bins, min=float(v_min.item()), max=float(v_max.item()))
-        bin_centers = torch.linspace(
-            float(v_min.item()),
-            float(v_max.item()),
-            bins,
-            device=values.device,
-            dtype=torch.float32,
-        )
+        # histc divides [min, max] into equal-width bins. Use their centers.
+        indices = torch.arange(bins, device=values.device, dtype=torch.float32)
+        bin_centers = v_min + (indices + 0.5) * ((v_max - v_min) / bins)
         total = hist.sum().clamp_min(1.0)
         weight0 = hist.cumsum(dim=0)
         weight1 = total - weight0
@@ -444,67 +415,64 @@ class WanT2V:
         flowtrack_memory_mode: str = "pre",
         assignment_sharpness: float = 30.0,
         state_cost: torch.Tensor = None,
+        support: torch.Tensor = None,
         return_pre_control: bool = False,
-    ) -> torch.Tensor:
-        """Solve FlowTrack's causal tracking controller.
-
-        Theory mapping:
-            d_k = reference_velocity
-            w_k = pre-execution control
-            u_k = executed control
-            w_k = (d_k + lambda_tau * w_{k-1}) / (1 + lambda_tau)
-            with state-dependent effort:
-            u_k = (d_k + lambda_tau * w_{k-1})
-                  / (1 + lambda_tau + a_k)
-
-        If lambda_tau > 0, the first effective step uses w_0 = 0, matching
-        the pre-execution recursion. If lambda_tau == 0, it degenerates to
-        direct execution u_k = d_k.
-        """
-        lam = float(max(0.0, flowtrack_lambda))
-        state_mode = str(flowtrack_state_mode).lower()
-        memory_mode = str(flowtrack_memory_mode).lower()
-        if state_mode not in {"otsu", "none", "uniform"}:
-            raise ValueError(f"Unsupported flowtrack_state_mode: {flowtrack_state_mode}")
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Algorithm 1. Carry m_k before applying support to form u_k."""
+        memory_mode = flowtrack_memory_mode.lower()
         if memory_mode not in {"pre", "none"}:
-            raise ValueError(f"Unsupported flowtrack_memory_mode: {flowtrack_memory_mode}")
+            raise ValueError(f"Unsupported flowtrack_memory_mode: {memory_mode}")
+        if flowtrack_state_mode.lower() not in {"otsu", "none", "uniform"}:
+            raise ValueError(f"Unsupported flowtrack_state_mode: {flowtrack_state_mode}")
+        lam = max(0.0, float(flowtrack_lambda)) if memory_mode == "pre" else 0.0
+        signal = reference_velocity.float()
+        direction = signal
+        if lam:
+            # m_0 = 0, so even the first step is divided by 1 + lambda.
+            if prev_control is not None:
+                direction = signal + lam * prev_control.to(signal)
+            direction = direction / (1.0 + lam)
 
-        drift = reference_velocity.to(dtype=torch.float32)
-        if lam == 0.0:
-            pre_control = drift
-            control = drift
-        else:
-            if prev_control is None:
-                prev = torch.zeros_like(drift)
-            else:
-                prev = prev_control.to(
-                    device=reference_velocity.device,
-                    dtype=torch.float32,
-                )
-            if memory_mode == "pre":
-                numerator = drift + lam * prev
-                pre_control = numerator / (1.0 + lam)
-            else:
-                pre_control = drift
-                numerator = (1.0 + lam) * pre_control
-            if state_cost is None:
-                state_cost = WanT2V._resolve_flowtrack_state_cost(
-                    reference_velocity,
-                    flowtrack_lambda=lam,
-                    flowtrack_s_min=flowtrack_s_min,
-                    flowtrack_state_mode=state_mode,
-                    assignment_sharpness=assignment_sharpness,
-                )
-            denom = 1.0 + lam + state_cost.to(
-                device=reference_velocity.device,
-                dtype=torch.float32,
+        if state_cost is not None:
+            if support is not None:
+                raise ValueError("Pass either support or state_cost")
+            support = (1.0 + lam) / (1.0 + lam + state_cost.to(signal))
+        elif support is None:
+            support, _ = WanT2V._flowtrack_support(
+                reference_velocity,
+                flowtrack_state_mode=flowtrack_state_mode,
+                flowtrack_s_min=flowtrack_s_min,
+                assignment_sharpness=assignment_sharpness,
             )
-            control = numerator / denom
-        control = control.to(device=reference_velocity.device, dtype=reference_velocity.dtype)
-        pre_control = pre_control.to(device=reference_velocity.device, dtype=reference_velocity.dtype)
+        control = (support.to(signal) * direction).to(reference_velocity.dtype)
         if return_pre_control:
-            return control, pre_control
+            return control, direction.to(reference_velocity.dtype)
         return control
+
+    @staticmethod
+    def _log_execution_drift(
+        step, source, current, following, sigma, next_sigma, control,
+        previous_control, high_response,
+    ):
+        """Log absolute per-step quantities from the execution-drift appendix."""
+        # p - q = x - source, so no extra branch evaluations are needed.
+        eps = 1e-12
+        before = (current - source) / (1.0 - sigma).clamp_min(eps)
+        after = (following - source) / (1.0 - next_sigma).clamp_min(eps)
+        endpoint_turn = torch.linalg.vector_norm(after - before)
+        u = control.float().flatten()
+        energy = control.float().square()
+        leakage = (energy * ~high_response).sum() / energy.sum().clamp_min(eps)
+        variation = None
+        if previous_control is not None:
+            prev = previous_control.float().flatten()
+            denom = u.norm() * prev.norm()
+            if denom > eps:
+                variation = (1.0 - (torch.dot(u, prev) / denom).clamp(-1, 1)).item()
+        logging.info(
+            "FlowTrack drift step %d endpoint_turn_l2=%.6g turn_variation=%s response_leakage=%.6g",
+            step, endpoint_turn.item(), variation, leakage.item(),
+        )
 
     def generate(self,
                  input_prompt,
@@ -691,7 +659,7 @@ class WanT2V:
                  region_guidance_out_mult_late=None,
                  esa_scale_late=None,
                  prior_force_late=None,
-                 use_traj_prox=True,
+                 use_traj_prox=False,
                  traj_lambda=0.20,
                  traj_log_stats=False,
                  use_flowtrack=True,
@@ -702,14 +670,19 @@ class WanT2V:
                  flowtrack_log_stats=None,
                  n_prompt="",
                  seed=-1,
-                 offload_model=True):
+                 offload_model=True,
+                 flowtrack_kappa=30.0):
         r"""
-        Generates video frames from text prompt using diffusion process.
+        Edit a source video using a shared-noise pair of guided velocity evaluations.
 
         Args:
             src_prompt (`str`):
-                Text prompt for content generation
-            size (tupele[`int`], *optional*, defaults to (1280,720)):
+                Description of the source video.
+            tgt_prompt (str):
+                Description of the edited video.
+            flowtrack_kappa (float):
+                Sharpness of soft Otsu support (default 30).
+            size (tuple[`int`], *optional*, defaults to (1280,720)):
                 Controls video resolution, (width,height).
             frame_num (`int`, *optional*, defaults to 81):
                 How many frames to sample from a video. The number should be 4n+1
@@ -717,7 +690,7 @@ class WanT2V:
                 Noise schedule shift parameter. Affects temporal dynamics
             sample_solver (`str`, *optional*, defaults to 'unipc'):
                 Solver used to sample the video.
-            sampling_steps (`int`, *optional*, defaults to 40):
+            sampling_steps (`int`, *optional*, defaults to 50):
                 Number of diffusion sampling steps. Higher values improve quality but slow generation
             guide_scale (`float`, *optional*, defaults 5.0):
                 Classifier-free guidance scale. Controls prompt adherence vs. creativity
@@ -742,14 +715,13 @@ class WanT2V:
                 - H: Frame height (from size)
                 - W: Frame width from size)
         """
-        # preprocess
-        F = frame_num
-        video = video.to('cuda')
-        latents = self.vae.encode(video) #[b,c,t,h,w]
-        target_shape = (self.vae.model.z_dim, (F - 1) // self.vae_stride[0] + 1,
-                        size[1] // self.vae_stride[1],
-                        size[0] // self.vae_stride[2])
+        if not 0 <= skip_timesteps < sampling_steps:
+            raise ValueError("Require 0 <= skip_timesteps < sampling_steps")
+        if not math.isfinite(flowtrack_kappa) or flowtrack_kappa <= 0:
+            raise ValueError("FlowTrack kappa must be finite and positive")
 
+        latents = self.vae.encode(video.to(self.device))
+        target_shape = latents[0].shape
         seq_len = math.ceil((target_shape[2] * target_shape[3]) /
                             (self.patch_size[1] * self.patch_size[2]) *
                             target_shape[1] / self.sp_size) * self.sp_size
@@ -760,20 +732,18 @@ class WanT2V:
         seed_g = torch.Generator(device=self.device)
         seed_g.manual_seed(seed)
 
+        text_device = torch.device("cpu") if self.t5_cpu else self.device
         if not self.t5_cpu:
-            self.text_encoder.model.to(self.device)
-            context_src = self.text_encoder([src_prompt], self.device)
-            context_tgt = self.text_encoder([tgt_prompt], self.device)
-            context_null = self.text_encoder([n_prompt], self.device)
-            if offload_model:
-                self.text_encoder.model.cpu()
-        # else:
-        #     context = self.text_encoder([src_prompt], torch.device('cpu'))
-        #     context_null = self.text_encoder([n_prompt], torch.device('cpu'))
-        #     context = [t.to(self.device) for t in context]
-        #     context_null = [t.to(self.device) for t in context_null]
+            self.text_encoder.model.to(text_device)
 
-        
+        def encode_prompt(prompt):
+            return [x.to(self.device) for x in self.text_encoder([prompt], text_device)]
+
+        context_src = encode_prompt(src_prompt)
+        context_tgt = encode_prompt(tgt_prompt)
+        context_null = encode_prompt(n_prompt)
+        if offload_model and not self.t5_cpu:
+            self.text_encoder.model.cpu()
 
         @contextmanager
         def noop_no_sync():
@@ -782,7 +752,7 @@ class WanT2V:
         no_sync = getattr(self.model, 'no_sync', noop_no_sync)
 
         # evaluation mode
-        with amp.autocast(dtype=self.param_dtype), torch.no_grad(), no_sync():
+        with torch.autocast("cuda", dtype=self.param_dtype, enabled=self.device.type == "cuda"), torch.no_grad(), no_sync():
 
             if sample_solver == 'unipc':
                 sample_scheduler = FlowUniPCMultistepScheduler(
@@ -805,12 +775,13 @@ class WanT2V:
             else:
                 raise NotImplementedError("Unsupported solver.")
 
-            # sample videos
+            sample_scheduler.set_begin_index(skip_timesteps)
+            sigmas = sample_scheduler.sigmas.to(self.device, dtype=torch.float32)
 
             arg_src = {'context': context_src, 'seq_len': seq_len}
             arg_tgt = {'context': context_tgt, 'seq_len': seq_len}
             arg_null = {'context': context_null, 'seq_len': seq_len}
-            start_latents = latents #[b, c, t, h, w]
+            start_latents = latents
             mv_latent = latents
             flowtrack_enabled = bool(use_flowtrack)
             if flowtrack_lambda is None:
@@ -825,6 +796,8 @@ class WanT2V:
                 raise ValueError(f"Unsupported flowtrack_state_mode: {flowtrack_state_mode}")
             if flowtrack_memory_mode not in {"pre", "none"}:
                 raise ValueError(f"Unsupported flowtrack_memory_mode: {flowtrack_memory_mode}")
+            if flowtrack_memory_mode == "none":
+                flowtrack_lambda = 0.0
             if flowtrack_enabled and (bool(use_prior_region) or bool(use_esa)):
                 logging.info(
                     "FlowTrack ignores prior-region / ESA execution layers; "
@@ -878,7 +851,7 @@ class WanT2V:
                     "None" if prior_force_late is None else f"{float(prior_force_late):.3f}",
                 )
 
-            total_edit_steps = max(1, int(len(timesteps) - int(skip_timesteps)))
+            total_edit_steps = len(timesteps) - skip_timesteps
             prev_reference_velocity = None
             prev_pre_control = None
             prev_executed_control = None
@@ -905,30 +878,22 @@ class WanT2V:
                 return late if progress >= switch_ratio else early
 
             for i, t in enumerate(tqdm(timesteps)):
-                noise = [
-                    torch.randn(
-                        target_shape[0],
-                        target_shape[1],
-                        target_shape[2],
-                        target_shape[3],
-                        dtype=torch.float32,
-                        device=self.device,
-                        generator=seed_g)
-                ]
-                latent_model_input = latents
-                timestep = [t]
-                timestep = torch.stack(timestep)
+                # Preserve the seeded noise stream when skipping the initial steps.
+                noise = torch.randn(target_shape, dtype=torch.float32, device=self.device, generator=seed_g)
                 if i < skip_timesteps:
                     continue
+                timestep = t.unsqueeze(0)
                 edit_progress = float(i - int(skip_timesteps) + 1) / float(total_edit_steps)
                 cur_tgt_guide_scale = float(_pick(tgt_guide_scale, tgt_guide_scale_late, edit_progress))
                 cur_region_guidance_out_mult = float(
                     _pick(region_guidance_out_mult, region_guidance_out_mult_late, edit_progress))
                 cur_esa_scale = float(_pick(esa_scale, esa_scale_late, edit_progress))
                 cur_prior_force = float(_pick(prior_force, prior_force_late, edit_progress))
-                t_prev = 1000 if i==0 else timesteps[i-1]
-                src_latent = [t_prev/1000.0*noise[0] + (1000-t_prev)/1000.0*start_latents[0]]
-                tgt_latent = [mv_latent[0]+src_latent[0]-start_latents[0]]
+                # Use the current continuous solver time (the model label is quantized).
+                sigma = sigmas[i]
+                source = start_latents[0]
+                src_latent = [(1.0 - sigma) * source + sigma * noise]
+                tgt_latent = [src_latent[0] + (mv_latent[0] - source)]
                 self.model.to(self.device)
                 noise_pred_cond_src = self.model(
                     src_latent, t=timestep, **arg_src)[0]
@@ -946,7 +911,7 @@ class WanT2V:
                 noise_pred_delta_base = noise_pred_tgt_base - noise_pred_src
 
                 if flowtrack_enabled:
-                    noise_pred_tgt = noise_pred_tgt_base
+                    noise_pred_candidate = noise_pred_delta_base
                 else:
                     noise_pred_tgt = self._apply_region_adaptive_guidance(
                         noise_pred_cond_tgt,
@@ -955,7 +920,7 @@ class WanT2V:
                         prior_region=prior_region_latent if bool(use_prior_region) else None,
                         out_mult=cur_region_guidance_out_mult,
                     )
-                noise_pred_candidate = noise_pred_tgt - noise_pred_src
+                    noise_pred_candidate = noise_pred_tgt - noise_pred_src
                 reference_velocity = noise_pred_candidate
                 noise_pred = reference_velocity
                 support_gate = None
@@ -980,22 +945,20 @@ class WanT2V:
                     )
 
                 if flowtrack_enabled:
-                    state_cost = None
-                    if flowtrack_lambda > 0.0:
-                        state_cost = self._resolve_flowtrack_state_cost(
-                            reference_velocity,
-                            flowtrack_lambda=flowtrack_lambda,
-                            flowtrack_s_min=flowtrack_s_min,
-                            flowtrack_state_mode=flowtrack_state_mode,
-                        )
+                    support, high_response = self._flowtrack_support(
+                        reference_velocity,
+                        flowtrack_s_min=flowtrack_s_min,
+                        flowtrack_state_mode=flowtrack_state_mode,
+                        assignment_sharpness=flowtrack_kappa,
+                        diagnostics=flowtrack_log_stats,
+                    )
                     noise_pred, pre_control = self._solve_flowtrack_control(
                         reference_velocity,
                         prev_control=prev_pre_control,
                         flowtrack_lambda=flowtrack_lambda,
-                        flowtrack_s_min=flowtrack_s_min,
                         flowtrack_state_mode=flowtrack_state_mode,
                         flowtrack_memory_mode=flowtrack_memory_mode,
-                        state_cost=state_cost,
+                        support=support,
                         return_pre_control=True,
                     )
                     if bool(flowtrack_log_stats):
@@ -1017,51 +980,31 @@ class WanT2V:
                             du = u_f - prev_u_f
                             flowtrack_stats["v_d"] += float(dd.square().sum().item())
                             flowtrack_stats["v_u"] += float(du.square().sum().item())
-                        if state_cost is not None:
-                            a_f = state_cost.to(dtype=torch.float32)
-                            flowtrack_stats["e_effort"] += float(
-                                (a_f * u_f.square()).sum().item()
-                            )
-                            flowtrack_stats["a_mean"] += float(a_f.mean().item())
-                            flowtrack_stats["a_count"] += 1
-                            s_f = (1.0 + lam) / (1.0 + lam + a_f)
-                            s_flat = s_f.flatten()
-                            flowtrack_stats["s_mean"] += float(s_f.mean().item())
-                            flowtrack_stats["s_q10"] += float(torch.quantile(s_flat, 0.10).item())
-                            flowtrack_stats["s_q50"] += float(torch.quantile(s_flat, 0.50).item())
-                            flowtrack_stats["s_q90"] += float(torch.quantile(s_flat, 0.90).item())
-                            flowtrack_stats["s_min"] = min(
-                                flowtrack_stats["s_min"],
-                                float(s_f.min().item()),
-                            )
-                            flowtrack_stats["s_count"] += 1
-                        if state_cost is not None:
-                            a_f = state_cost.to(dtype=torch.float32)
-                            effort_rms = float(
-                                (a_f * u_f.square()).mean().sqrt().item()
-                            )
-                            a_mean = float(a_f.mean().item())
-                            s_f = (1.0 + lam) / (1.0 + lam + a_f)
-                            s_mean = float(s_f.mean().item())
-                            s_flat = s_f.flatten()
-                            s_q10 = float(torch.quantile(s_flat, 0.10).item())
-                            s_q50 = float(torch.quantile(s_flat, 0.50).item())
-                            s_q90 = float(torch.quantile(s_flat, 0.90).item())
-                            s_min_obs = float(s_f.min().item())
-                        else:
-                            a_f = torch.zeros_like(u_f[:1], dtype=torch.float32)
-                            effort_rms = 0.0
-                            a_mean = 0.0
-                            s_mean = 1.0
-                            s_q10 = 1.0
-                            s_q50 = 1.0
-                            s_q90 = 1.0
-                            s_min_obs = 1.0
+                        s_f = support.float()
+                        # Zero support is the limiting case. Avoid inf * 0 in logging.
+                        a_f = (1.0 + lam) * (s_f.clamp_min(torch.finfo(s_f.dtype).tiny).reciprocal() - 1.0)
+                        effort = a_f * u_f.square()
+                        effort_rms = effort.mean().sqrt().item()
+                        flowtrack_stats["e_effort"] += effort.sum().item()
+                        a_mean = a_f.mean().item()
+                        flowtrack_stats["a_mean"] += a_mean
+                        flowtrack_stats["a_count"] += 1
+                        s_mean = s_f.mean().item()
+                        s_q10, s_q50, s_q90 = torch.quantile(
+                            s_f.flatten(), s_f.new_tensor([0.1, 0.5, 0.9])
+                        ).tolist()
+                        s_min_obs = s_f.min().item()
+                        flowtrack_stats["s_mean"] += s_mean
+                        flowtrack_stats["s_q10"] += s_q10
+                        flowtrack_stats["s_q50"] += s_q50
+                        flowtrack_stats["s_q90"] += s_q90
+                        flowtrack_stats["s_min"] = min(flowtrack_stats["s_min"], s_min_obs)
+                        flowtrack_stats["s_count"] += 1
                         if prev_executed_control is None:
                             du_rms = 0.0
                         else:
                             du_rms = float(du_step.square().mean().sqrt().item())
-                        optimality = (1.0 + lam) * (u_f - w_f) + a_f * u_f
+                        optimality = torch.where(s_f > 0, (1.0 + lam) * (u_f - w_f) + a_f * u_f, u_f)
                         flowtrack_stats["r_opt"] += float(optimality.square().sum().item())
                         optimality_rms = float(optimality.square().mean().sqrt().item())
                         if effective_step == 1 or effective_step == total_edit_steps or (effective_step % 10) == 0:
@@ -1112,11 +1055,17 @@ class WanT2V:
                     mv_latent[0].unsqueeze(0),
                     return_dict=False,
                     generator=seed_g)[0]
-                mv_latent = [temp_x0.squeeze(0)]
-                if flowtrack_enabled:
+                next_latent = temp_x0.squeeze(0)
+                if flowtrack_enabled and flowtrack_log_stats:
+                    self._log_execution_drift(
+                        effective_step, source, mv_latent[0], next_latent,
+                        sigma, sigmas[i + 1], noise_pred, prev_executed_control, high_response,
+                    )
                     prev_reference_velocity = reference_velocity.detach()
-                    prev_pre_control = pre_control.detach()
                     prev_executed_control = noise_pred.detach()
+                mv_latent = [next_latent]
+                if flowtrack_enabled:
+                    prev_pre_control = pre_control.detach()
                 elif bool(use_traj_prox):
                     prev_executed_control = pre_control.detach()
 
@@ -1174,7 +1123,8 @@ class WanT2V:
         del sample_scheduler
         if offload_model:
             gc.collect()
-            torch.cuda.synchronize()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
         if dist.is_initialized():
             dist.barrier()
 
