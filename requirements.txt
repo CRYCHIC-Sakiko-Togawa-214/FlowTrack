@@ -17,7 +17,6 @@ imageio
 imageio-ffmpeg
 tqdm
 scipy
-psutil
 requests
 packaging
 dashscope

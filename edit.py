@@ -2,7 +2,6 @@ import argparse
 from datetime import datetime
 import glob
 import logging
-import math
 import os
 import sys
 import warnings
@@ -36,18 +35,12 @@ def _validate_args(args):
     # Standard FlowTrack setting for text-to-video editing.
     if args.sample_steps is None:
         args.sample_steps = 50
-    if not 0 <= args.skip_timesteps < args.sample_steps:
-        raise ValueError("Require 0 <= --skip_timesteps < --sample_steps.")
-    if not math.isfinite(args.flowtrack_kappa) or args.flowtrack_kappa <= 0:
-        raise ValueError("--flowtrack_kappa must be finite and positive.")
 
     if args.sample_shift is None:
         args.sample_shift = 5.0
 
     if args.frame_num is None:
         args.frame_num = 81
-    if args.frame_num <= 0:
-        raise ValueError("--frame_num must be positive.")
 
     args.base_seed = args.base_seed if args.base_seed >= 0 else random.randint(
         0, sys.maxsize)
@@ -58,9 +51,8 @@ def _validate_args(args):
 
     # Core method knobs: keep values in safe ranges.
     if args.use_flowtrack is None:
-        args.use_flowtrack = True if args.use_traj_prox is None else args.use_traj_prox
-    # Disabling FlowTrack alone selects direct execution.
-    args.use_traj_prox = not args.use_flowtrack and bool(args.use_traj_prox)
+        args.use_flowtrack = bool(args.use_traj_prox)
+    args.use_flowtrack = bool(args.use_flowtrack)
     if args.flowtrack_lambda is None:
         args.flowtrack_lambda = float(args.traj_lambda)
     args.flowtrack_lambda = float(max(0.0, float(args.flowtrack_lambda)))
@@ -119,8 +111,8 @@ def _parse_args():
     parser.add_argument(
         "--size",
         type=str,
-        default="832*480",
-        choices=SUPPORTED_SIZES["t2v-1.3B"],
+        default="1280*720",
+        choices=list(SIZE_CONFIGS.keys()),
         help="Output size for single-video editing."
     )
     parser.add_argument(
@@ -254,7 +246,7 @@ def _parse_args():
         "--skip_timesteps",
         type=int,
         default=16,
-        help="Skip this many initial sampling steps (default 16).")
+        help=argparse.SUPPRESS)
     parser.add_argument(
         "--use_prior_region",
         type=str2bool,
@@ -355,8 +347,8 @@ def _parse_args():
     parser.add_argument(
         "--use_traj_prox",
         type=str2bool,
-        default=None,
-        help="Legacy alias for --use_flowtrack. Set true with --use_flowtrack false for the old proximal controller.",
+        default=True,
+        help="Legacy alias for --use_flowtrack when --use_flowtrack is unset.",
     )
     parser.add_argument(
         "--traj_lambda",
@@ -374,19 +366,13 @@ def _parse_args():
         "--use_flowtrack",
         type=str2bool,
         default=None,
-        help="Enable FlowTrack causal execution control (default true).",
+        help="Enable FlowTrack causal execution control. If unset, follows --use_traj_prox.",
     )
     parser.add_argument(
         "--flowtrack_lambda",
         type=float,
-        default=None,
-        help="FlowTrack memory strength lambda >= 0 (defaults to --traj_lambda, 0.20).",
-    )
-    parser.add_argument(
-        "--flowtrack_kappa",
-        type=float,
-        default=30.0,
-        help="Positive sigmoid sharpness for Otsu support (default 30).",
+        default=0.20,
+        help="FlowTrack memory strength lambda >= 0.",
     )
     parser.add_argument(
         "--flowtrack_s_min",
@@ -412,7 +398,7 @@ def _parse_args():
         "--flowtrack_log_stats",
         type=str2bool,
         default=None,
-        help="Log tracking, endpoint turn, directional variation and response leakage per edit.",
+        help="Log FlowTrack V_d, V_u, E_track, rho_var, and rho_track diagnostics.",
     )
     
     # FiVE
@@ -727,8 +713,6 @@ def load_frames_path(video_path=None, num_frames=41, target_size=(832, 480)):
         
         frames.append(frame)
 
-    if not frames:
-        raise ValueError(f"No readable frames in {video_path}")
     # Convert frame list to tensor
     frames_tensor = torch.tensor(np.array(frames)).float()
     frames_tensor = frames_tensor.permute(1,0,2,3).unsqueeze(0)
@@ -742,19 +726,12 @@ def generate(args):
     device = local_rank
     _init_logging(rank, args.log_file)
 
-    if args.video_path.lower().endswith('.mp4'):
-        loader = load_frames
+    if args.video_path.endswith('.mp4'):
+        video = load_frames(args.video_path)
     elif os.path.isdir(args.video_path):
-        loader = load_frames_path
+        video = load_frames_path(args.video_path)
     else:
         raise ValueError(f"Invalid video path: {args.video_path}")
-    video = loader(args.video_path, num_frames=min(41, args.frame_num),
-                   target_size=SIZE_CONFIGS[args.size])
-    frame_count = video.shape[2]
-    model_frame_num = _pad_to_4n1(frame_count)
-    if model_frame_num > frame_count:
-        last = video[:, :, -1:].expand(-1, -1, model_frame_num - frame_count, -1, -1)
-        video = torch.cat([video, last], dim=2)
 
     if args.offload_model is None:
         args.offload_model = False if world_size > 1 else True
@@ -864,7 +841,7 @@ def generate(args):
                 prior_region_mask = _load_prior_region_mask(
                     prior_region_root=prior_region_root,
                     video_name=video_name,
-                    frame_num=model_frame_num,
+                    frame_num=min(args.frame_num, int(video.shape[2])),
                     target_size=SIZE_CONFIGS[args.size],
                 )
                 if prior_region_mask is None:
@@ -879,7 +856,7 @@ def generate(args):
             args.prompt,
             args.tgt_prompt,
             size=SIZE_CONFIGS[args.size],
-            frame_num=model_frame_num,
+            frame_num=min(args.frame_num, video.shape[2]),
             shift=args.sample_shift,
             sample_solver=args.sample_solver,
             sampling_steps=args.sample_steps,
@@ -907,15 +884,12 @@ def generate(args):
             traj_log_stats=args.traj_log_stats,
             use_flowtrack=args.use_flowtrack,
             flowtrack_lambda=args.flowtrack_lambda,
-            flowtrack_kappa=args.flowtrack_kappa,
             flowtrack_s_min=args.flowtrack_s_min,
             flowtrack_state_mode=args.flowtrack_state_mode,
             flowtrack_memory_mode=args.flowtrack_memory_mode,
             flowtrack_log_stats=args.flowtrack_log_stats,
             seed=args.base_seed,
             offload_model=args.offload_model)
-        if video is not None:
-            video = video[:, :frame_count]
         
     else:
         if args.prompt is None:
@@ -1199,7 +1173,6 @@ if __name__ == "__main__":
                     traj_log_stats=args.traj_log_stats,
                     use_flowtrack=args.use_flowtrack,
                     flowtrack_lambda=args.flowtrack_lambda,
-                    flowtrack_kappa=args.flowtrack_kappa,
                     flowtrack_s_min=args.flowtrack_s_min,
                     flowtrack_state_mode=args.flowtrack_state_mode,
                     flowtrack_memory_mode=args.flowtrack_memory_mode,
